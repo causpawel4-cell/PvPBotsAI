@@ -1,0 +1,14 @@
+name: PvPBotsAI
+version: 1.0.0
+main: pl.pvpbots.PvPBotsPlugin
+api-version: '1.21'
+author: ChatGPT
+description: AI PvP training bots for Paper servers
+commands:
+  pvpbot:
+    description: Manage PvP AI bots
+    usage: /pvpbot <create|remove|removeall|list|target|skin>
+    permission: pvpbot.admin
+permissions:
+  pvpbot.admin:
+    default: op
