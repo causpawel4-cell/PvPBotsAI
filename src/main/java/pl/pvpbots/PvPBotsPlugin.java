@@ -1,5 +1,18 @@
 package pl.pvpbots;
 
+import com.github.retrooper.packetevents.PacketEvents;
+import com.github.retrooper.packetevents.protocol.player.TextureProperty;
+import com.github.retrooper.packetevents.protocol.player.UserProfile;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityEquipment;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityHeadLook;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityRelativeMoveAndRotation;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerInfoRemove;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerInfoUpdate;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnPlayer;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import io.github.retrooper.packetevents.util.SpigotConversionUtil;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Location;
@@ -8,137 +21,272 @@ import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
-import org.bukkit.entity.Entity;
-import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
-import org.bukkit.entity.Zombie;
-import org.bukkit.inventory.EntityEquipment;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.util.Vector;
 
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 
-public final class PvPBotsPlugin extends JavaPlugin {
-    private NamespacedKey botKey;
-    private BukkitTask aiTask;
+public final class PvPBotsPlugin extends JavaPlugin implements Listener {
+    private static final class BotNpc {
+        final int entityId;
+        final UUID uuid;
+        final String name;
+        Location location;
+        UUID manualTarget;
+        List<TextureProperty> textures = new ArrayList<>();
+
+        BotNpc(int entityId, UUID uuid, String name, Location location) {
+            this.entityId = entityId;
+            this.uuid = uuid;
+            this.name = name;
+            this.location = location.clone();
+        }
+    }
+
+    private final Map<String, BotNpc> botsByName = new HashMap<>();
+    private NamespacedKey skinKey;
+    private BukkitTask tickTask;
 
     @Override
     public void onEnable() {
-        botKey = new NamespacedKey(this, "pvpbot");
-        getLogger().info("PvPBotsAI 1.0.0 enabled.");
-        aiTask = Bukkit.getScheduler().runTaskTimer(this, this::tickBots, 10L, 10L);
+        skinKey = new NamespacedKey(this, "bot_skin");
+        Bukkit.getPluginManager().registerEvents(this, this);
+        tickTask = Bukkit.getScheduler().runTaskTimer(this, this::tickBots, 5L, 5L);
+        getLogger().info("PvPBotsAI (Player NPC mode) enabled.");
     }
 
     @Override
     public void onDisable() {
-        if (aiTask != null) aiTask.cancel();
-        for (World world : Bukkit.getWorlds()) {
-            for (Entity entity : world.getEntities()) {
-                if (isBot(entity)) entity.remove();
+        if (tickTask != null) tickTask.cancel();
+        for (BotNpc bot : new ArrayList<>(botsByName.values())) {
+            for (Player viewer : Bukkit.getOnlinePlayers()) {
+                despawnBotFor(bot, viewer);
             }
+        }
+        botsByName.clear();
+    }
+
+    @EventHandler
+    public void onJoin(PlayerJoinEvent event) {
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            for (BotNpc bot : botsByName.values()) {
+                if (bot.location.getWorld() != null && bot.location.getWorld().equals(event.getPlayer().getWorld())) {
+                    spawnBotFor(bot, event.getPlayer());
+                }
+            }
+        }, 15L);
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        UUID left = event.getPlayer().getUniqueId();
+        for (BotNpc bot : botsByName.values()) {
+            if (left.equals(bot.manualTarget)) bot.manualTarget = null;
         }
     }
 
-    private boolean isBot(Entity entity) {
-        return entity instanceof Zombie z
-                && z.getPersistentDataContainer().has(botKey, PersistentDataType.BYTE);
+    private void createBot(Player creator, String name, String skinSource) {
+        String cleanName = name.length() > 16 ? name.substring(0, 16) : name;
+        String key = cleanName.toLowerCase(Locale.ROOT);
+        if (botsByName.containsKey(key)) {
+            creator.sendMessage(ChatColor.RED + "Bot o takim nicku juz istnieje.");
+            return;
+        }
+
+        int fakeEntityId = ThreadLocalRandom.current().nextInt(500_000_000, 999_999_999);
+        BotNpc bot = new BotNpc(fakeEntityId, UUID.randomUUID(), cleanName, creator.getLocation().clone().add(1.5, 0, 0));
+        botsByName.put(key, bot);
+
+        for (Player viewer : creator.getWorld().getPlayers()) {
+            spawnBotFor(bot, viewer);
+        }
+
+        if (skinSource != null && !skinSource.isBlank()) {
+            fetchSkinAsync(skinSource, textures -> {
+                bot.textures = textures;
+                for (Player viewer : creator.getWorld().getPlayers()) {
+                    despawnBotFor(bot, viewer);
+                    spawnBotFor(bot, viewer);
+                }
+            });
+        }
+
+        creator.sendMessage(ChatColor.GREEN + "Utworzono bota-gracza " + cleanName + ".");
     }
 
-    private List<Zombie> getBots() {
-        List<Zombie> bots = new ArrayList<>();
-        for (World world : Bukkit.getWorlds()) {
-            for (Entity entity : world.getEntities()) {
-                if (isBot(entity)) bots.add((Zombie) entity);
+    private void fetchSkinAsync(String username, java.util.function.Consumer<List<TextureProperty>> callback) {
+        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            try {
+                URL uuidUrl = new URL("https://api.mojang.com/users/profiles/minecraft/" + username);
+                HttpURLConnection conn = (HttpURLConnection) uuidUrl.openConnection();
+                conn.setConnectTimeout(4000);
+                conn.setReadTimeout(4000);
+                if (conn.getResponseCode() != 200) return;
+
+                JsonObject profileJson;
+                try (InputStreamReader reader = new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)) {
+                    profileJson = JsonParser.parseReader(reader).getAsJsonObject();
+                }
+                String id = profileJson.get("id").getAsString();
+
+                URL sessionUrl = new URL("https://sessionserver.mojang.com/session/minecraft/profile/" + id + "?unsigned=false");
+                HttpURLConnection sConn = (HttpURLConnection) sessionUrl.openConnection();
+                sConn.setConnectTimeout(4000);
+                sConn.setReadTimeout(4000);
+                if (sConn.getResponseCode() != 200) return;
+
+                JsonObject sessionJson;
+                try (InputStreamReader reader = new InputStreamReader(sConn.getInputStream(), StandardCharsets.UTF_8)) {
+                    sessionJson = JsonParser.parseReader(reader).getAsJsonObject();
+                }
+
+                List<TextureProperty> props = new ArrayList<>();
+                for (var el : sessionJson.getAsJsonArray("properties")) {
+                    JsonObject prop = el.getAsJsonObject();
+                    if ("textures".equals(prop.get("name").getAsString())) {
+                        String value = prop.get("value").getAsString();
+                        String sig = prop.has("signature") ? prop.get("signature").getAsString() : null;
+                        props.add(new TextureProperty("textures", value, sig));
+                    }
+                }
+                Bukkit.getScheduler().runTask(this, () -> callback.accept(props));
+            } catch (Exception ignored) {
             }
-        }
-        return bots;
+        });
+    }
+
+    private void spawnBotFor(BotNpc bot, Player viewer) {
+        UserProfile profile = new UserProfile(bot.uuid, bot.name, bot.textures);
+        WrapperPlayServerPlayerInfoUpdate.PlayerData data = new WrapperPlayServerPlayerInfoUpdate.PlayerData(
+                null,
+                profile,
+                false,
+                0,
+                com.github.retrooper.packetevents.protocol.player.GameMode.SURVIVAL,
+                null,
+                null
+        );
+
+        var api = PacketEvents.getAPI().getPlayerManager();
+        api.sendPacket(viewer, new WrapperPlayServerPlayerInfoUpdate(
+                EnumSet.of(
+                        WrapperPlayServerPlayerInfoUpdate.Action.ADD_PLAYER,
+                        WrapperPlayServerPlayerInfoUpdate.Action.UPDATE_LISTED
+                ),
+                List.of(data)
+        ));
+
+        com.github.retrooper.packetevents.protocol.world.Location peLoc = SpigotConversionUtil.fromBukkitLocation(bot.location);
+        api.sendPacket(viewer, new WrapperPlayServerSpawnPlayer(bot.entityId, bot.uuid, peLoc));
+        sendEquipment(bot, viewer);
+    }
+
+    private void despawnBotFor(BotNpc bot, Player viewer) {
+        var api = PacketEvents.getAPI().getPlayerManager();
+        api.sendPacket(viewer, new WrapperPlayServerDestroyEntities(bot.entityId));
+        api.sendPacket(viewer, new WrapperPlayServerPlayerInfoRemove(bot.uuid));
+    }
+
+    private void sendEquipment(BotNpc bot, Player viewer) {
+        List<com.github.retrooper.packetevents.protocol.player.Equipment> items = List.of(
+                new com.github.retrooper.packetevents.protocol.player.Equipment(
+                        com.github.retrooper.packetevents.protocol.player.EquipmentSlot.HELMET,
+                        SpigotConversionUtil.fromBukkitItemStack(new ItemStack(Material.NETHERITE_HELMET))
+                ),
+                new com.github.retrooper.packetevents.protocol.player.Equipment(
+                        com.github.retrooper.packetevents.protocol.player.EquipmentSlot.CHEST_PLATE,
+                        SpigotConversionUtil.fromBukkitItemStack(new ItemStack(Material.NETHERITE_CHESTPLATE))
+                ),
+                new com.github.retrooper.packetevents.protocol.player.Equipment(
+                        com.github.retrooper.packetevents.protocol.player.EquipmentSlot.LEGGINGS,
+                        SpigotConversionUtil.fromBukkitItemStack(new ItemStack(Material.NETHERITE_LEGGINGS))
+                ),
+                new com.github.retrooper.packetevents.protocol.player.Equipment(
+                        com.github.retrooper.packetevents.protocol.player.EquipmentSlot.BOOTS,
+                        SpigotConversionUtil.fromBukkitItemStack(new ItemStack(Material.NETHERITE_BOOTS))
+                ),
+                new com.github.retrooper.packetevents.protocol.player.Equipment(
+                        com.github.retrooper.packetevents.protocol.player.EquipmentSlot.MAIN_HAND,
+                        SpigotConversionUtil.fromBukkitItemStack(new ItemStack(Material.NETHERITE_SWORD))
+                ),
+                new com.github.retrooper.packetevents.protocol.player.Equipment(
+                        com.github.retrooper.packetevents.protocol.player.EquipmentSlot.OFF_HAND,
+                        SpigotConversionUtil.fromBukkitItemStack(new ItemStack(Material.TOTEM_OF_UNDYING))
+                )
+        );
+        PacketEvents.getAPI().getPlayerManager().sendPacket(viewer, new WrapperPlayServerEntityEquipment(bot.entityId, items));
     }
 
     private void tickBots() {
-        List<Zombie> bots = getBots();
-        for (Zombie bot : bots) {
-            if (bot.isDead() || !bot.isValid()) continue;
+        for (BotNpc bot : botsByName.values()) {
+            World world = bot.location.getWorld();
+            if (world == null || world.getPlayers().isEmpty()) continue;
 
-            LivingEntity target = findTarget(bot, bots);
+            Player target = null;
+            if (bot.manualTarget != null) {
+                Player p = Bukkit.getPlayer(bot.manualTarget);
+                if (p != null && p.isOnline() && p.getWorld().equals(world) && !p.isDead()) {
+                    target = p;
+                }
+            }
             if (target == null) {
-                bot.setTarget(null);
-                continue;
+                double bestDistSq = 24.0 * 24.0;
+                for (Player p : world.getPlayers()) {
+                    if (p.isDead() || p.getGameMode().name().equals("SPECTATOR")) continue;
+                    double d = p.getLocation().distanceSquared(bot.location);
+                    if (d < bestDistSq) {
+                        bestDistSq = d;
+                        target = p;
+                    }
+                }
             }
+            if (target == null) continue;
 
-            bot.setTarget(target);
-            // Keep the bot aggressive without letting it burn in daylight.
-            bot.setShouldBurnInDay(false);
-            if (bot.getLocation().distanceSquared(target.getLocation()) <= 3.2 * 3.2
-                    && bot.hasLineOfSight(target)) {
-                // Vanilla mob AI performs the actual melee hit and pathfinding.
-                // This plugin selects targets and equips the bot; it does not fake player packets.
+            Location oldLoc = bot.location.clone();
+            Vector dir = target.getLocation().toVector().subtract(bot.location.toVector()).setY(0);
+            if (dir.lengthSquared() > 0.001) {
+                dir.normalize().multiply(0.32);
+                Location next = bot.location.clone().add(dir);
+                double y = world.getHighestBlockYAt(next.getBlockX(), next.getBlockZ()) + 1.0;
+                next.setY(Math.max(y, bot.location.getY() - 1.0));
+
+                float yaw = (float) Math.toDegrees(Math.atan2(-dir.getX(), dir.getZ()));
+                next.setYaw(yaw);
+                next.setPitch(0f);
+
+                double dx = (next.getX() - oldLoc.getX()) * 4096.0;
+                double dy = (next.getY() - oldLoc.getY()) * 4096.0;
+                double dz = (next.getZ() - oldLoc.getZ()) * 4096.0;
+
+                bot.location = next;
+                var api = PacketEvents.getAPI().getPlayerManager();
+                for (Player viewer : world.getPlayers()) {
+                    api.sendPacket(viewer, new WrapperPlayServerEntityRelativeMoveAndRotation(
+                            bot.entityId, dx, dy, dz, yaw, 0f, true
+                    ));
+                    api.sendPacket(viewer, new WrapperPlayServerEntityHeadLook(bot.entityId, yaw));
+                }
             }
         }
-    }
-
-    private LivingEntity findTarget(Zombie bot, List<Zombie> bots) {
-        double maxDistanceSq = 24 * 24;
-        LivingEntity best = null;
-        double bestDistance = maxDistanceSq;
-
-        for (Zombie other : bots) {
-            if (other.equals(bot) || other.isDead() || !other.getWorld().equals(bot.getWorld())) continue;
-            double d = bot.getLocation().distanceSquared(other.getLocation());
-            if (d < bestDistance) {
-                best = other;
-                bestDistance = d;
-            }
-        }
-        for (Player player : bot.getWorld().getPlayers()) {
-            if (player.isDead() || player.getGameMode().name().equals("SPECTATOR")) continue;
-            double d = bot.getLocation().distanceSquared(player.getLocation());
-            if (d < bestDistance) {
-                best = player;
-                bestDistance = d;
-            }
-        }
-        return best;
-    }
-
-    private void equip(Zombie bot) {
-        EntityEquipment equipment = bot.getEquipment();
-        if (equipment == null) return;
-        equipment.setHelmet(new ItemStack(Material.NETHERITE_HELMET));
-        equipment.setChestplate(new ItemStack(Material.NETHERITE_CHESTPLATE));
-        equipment.setLeggings(new ItemStack(Material.NETHERITE_LEGGINGS));
-        equipment.setBoots(new ItemStack(Material.NETHERITE_BOOTS));
-        equipment.setItemInMainHand(new ItemStack(Material.NETHERITE_SWORD));
-        equipment.setItemInOffHand(new ItemStack(Material.TOTEM_OF_UNDYING));
-        equipment.setHelmetDropChance(0);
-        equipment.setChestplateDropChance(0);
-        equipment.setLeggingsDropChance(0);
-        equipment.setBootsDropChance(0);
-        equipment.setItemInMainHandDropChance(0);
-        equipment.setItemInOffHandDropChance(0);
-    }
-
-    private void createBot(Player creator, String name) {
-        String cleanName = name.length() > 16 ? name.substring(0, 16) : name;
-        Location spawn = creator.getLocation().clone().add(1.5, 0, 0);
-        Zombie bot = creator.getWorld().spawn(spawn, Zombie.class, z -> {
-            z.setAdult();
-            z.setCustomName(ChatColor.AQUA + cleanName);
-            z.setCustomNameVisible(true);
-            z.setRemoveWhenFarAway(false);
-            z.setPersistent(true);
-            z.setCanPickupItems(false);
-            z.setShouldBurnInDay(false);
-            z.getPersistentDataContainer().set(botKey, PersistentDataType.BYTE, (byte) 1);
-        });
-        equip(bot);
-        creator.sendMessage(ChatColor.GREEN + "Utworzono bota " + cleanName + ".");
-        creator.sendMessage(ChatColor.GRAY + "To wersja 1.0: bot jest NPC typu mob, nie fake-playerem.");
     }
 
     @Override
@@ -149,12 +297,12 @@ public final class PvPBotsPlugin extends JavaPlugin {
             return true;
         }
         if (args.length == 0) {
-            sender.sendMessage(ChatColor.YELLOW + "/pvpbot create <nick>");
+            sender.sendMessage(ChatColor.YELLOW + "/pvpbot create <nick> [skin]");
             sender.sendMessage(ChatColor.YELLOW + "/pvpbot remove <nick>");
             sender.sendMessage(ChatColor.YELLOW + "/pvpbot removeall");
             sender.sendMessage(ChatColor.YELLOW + "/pvpbot list");
             sender.sendMessage(ChatColor.YELLOW + "/pvpbot target <nick> <gracz>");
-            sender.sendMessage(ChatColor.YELLOW + "/pvpbot skin <nick> <skin-gracza> (zapisuje nazwę; skin w kolejnej wersji)");
+            sender.sendMessage(ChatColor.YELLOW + "/pvpbot skin <nick> <skin-gracza>");
             return true;
         }
 
@@ -165,51 +313,70 @@ public final class PvPBotsPlugin extends JavaPlugin {
                     return true;
                 }
                 if (args.length < 2) {
-                    sender.sendMessage(ChatColor.RED + "Uzycie: /pvpbot create <nick>");
+                    sender.sendMessage(ChatColor.RED + "Uzycie: /pvpbot create <nick> [skin]");
                     return true;
                 }
-                createBot(player, args[1]);
+                String skin = args.length >= 3 ? args[2] : args[1];
+                createBot(player, args[1], skin);
             }
             case "remove" -> {
                 if (args.length < 2) {
                     sender.sendMessage(ChatColor.RED + "Uzycie: /pvpbot remove <nick>");
                     return true;
                 }
-                Zombie bot = getBots().stream()
-                        .filter(z -> z.getCustomName() != null && ChatColor.stripColor(z.getCustomName()).equalsIgnoreCase(args[1]))
-                        .findFirst().orElse(null);
-                if (bot == null) sender.sendMessage(ChatColor.RED + "Nie znaleziono bota.");
-                else {
-                    bot.remove();
+                BotNpc bot = botsByName.remove(args[1].toLowerCase(Locale.ROOT));
+                if (bot == null) {
+                    sender.sendMessage(ChatColor.RED + "Nie znaleziono bota.");
+                } else {
+                    for (Player viewer : Bukkit.getOnlinePlayers()) despawnBotFor(bot, viewer);
                     sender.sendMessage(ChatColor.GREEN + "Usunieto bota.");
                 }
             }
             case "removeall" -> {
-                int count = 0;
-                for (Zombie bot : getBots()) { bot.remove(); count++; }
+                int count = botsByName.size();
+                for (BotNpc bot : botsByName.values()) {
+                    for (Player viewer : Bukkit.getOnlinePlayers()) despawnBotFor(bot, viewer);
+                }
+                botsByName.clear();
                 sender.sendMessage(ChatColor.GREEN + "Usunieto boty: " + count);
             }
             case "list" -> {
-                List<Zombie> bots = getBots();
-                sender.sendMessage(ChatColor.GOLD + "Boty (" + bots.size() + "):");
-                for (Zombie bot : bots) sender.sendMessage(ChatColor.YELLOW + "- " + ChatColor.stripColor(bot.getCustomName()));
+                sender.sendMessage(ChatColor.GOLD + "Boty (" + botsByName.size() + "):");
+                for (BotNpc bot : botsByName.values()) sender.sendMessage(ChatColor.YELLOW + "- " + bot.name);
             }
             case "target" -> {
                 if (args.length < 3) {
                     sender.sendMessage(ChatColor.RED + "Uzycie: /pvpbot target <nick-bota> <gracz>");
                     return true;
                 }
-                Zombie bot = getBots().stream()
-                        .filter(z -> z.getCustomName() != null && ChatColor.stripColor(z.getCustomName()).equalsIgnoreCase(args[1]))
-                        .findFirst().orElse(null);
+                BotNpc bot = botsByName.get(args[1].toLowerCase(Locale.ROOT));
                 Player target = Bukkit.getPlayerExact(args[2]);
-                if (bot == null || target == null) sender.sendMessage(ChatColor.RED + "Nie znaleziono bota lub gracza online.");
-                else {
-                    bot.setTarget(target);
+                if (bot == null || target == null) {
+                    sender.sendMessage(ChatColor.RED + "Nie znaleziono bota lub gracza online.");
+                } else {
+                    bot.manualTarget = target.getUniqueId();
                     sender.sendMessage(ChatColor.GREEN + "Ustawiono cel bota.");
                 }
             }
-            case "skin" -> sender.sendMessage(ChatColor.YELLOW + "Skiny fake-playerow beda w wersji 1.1. Ta wersja zapisuje tylko NPC z nickiem; komenda skin nie zmienia jeszcze wygladu.");
+            case "skin" -> {
+                if (args.length < 3) {
+                    sender.sendMessage(ChatColor.RED + "Uzycie: /pvpbot skin <nick> <skin-gracza>");
+                    return true;
+                }
+                BotNpc bot = botsByName.get(args[1].toLowerCase(Locale.ROOT));
+                if (bot == null) {
+                    sender.sendMessage(ChatColor.RED + "Nie znaleziono bota.");
+                    return true;
+                }
+                fetchSkinAsync(args[2], textures -> {
+                    bot.textures = textures;
+                    for (Player viewer : Bukkit.getOnlinePlayers()) {
+                        despawnBotFor(bot, viewer);
+                        spawnBotFor(bot, viewer);
+                    }
+                    sender.sendMessage(ChatColor.GREEN + "Zaktualizowano skin bota.");
+                });
+            }
             default -> sender.sendMessage(ChatColor.RED + "Nieznana komenda. Uzyj /pvpbot.");
         }
         return true;
